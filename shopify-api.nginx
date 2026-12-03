@@ -1,0 +1,106 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# /etc/nginx/sites-available/shopify-api
+# Reverse proxy: public IP :80 → backend :8080
+#
+# Why nginx in front of the Go binary?
+#  1. Bots/users hit http://104.207.74.15/ on port 80 (clean URLs, no :8080)
+#  2. nginx buffers slow clients so the Go server never blocks on slow writers
+#  3. nginx handles keep-alive pooling to the backend → fewer FDs on Go side
+#  4. Access log + error log separated from application log
+#  5. Optional: easy to add HTTPS later with certbot --nginx (no domain needed
+#     for IP-only; certbot will issue a self-signed cert or you can use a free
+#     CA like ZeroSSL that supports IP SANs)
+#
+# Install:
+#   apt-get install -y nginx
+#   cp shopify-api.nginx /etc/nginx/sites-available/shopify-api
+#   ln -s /etc/nginx/sites-available/shopify-api /etc/nginx/sites-enabled/
+#   rm -f /etc/nginx/sites-enabled/default
+#   nginx -t                  # test config
+#   systemctl reload nginx
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Upstream: the Go backend ──────────────────────────────────────────────────
+upstream shopify_api_backend {
+    server 127.0.0.1:8080;
+
+    # Long-lived keep-alive pool to the backend. Critical for performance:
+    # every reused connection saves a TCP+TLS handshake (~300ms).
+    keepalive 1024;
+    keepalive_requests 10000;
+    keepalive_timeout 300s;
+}
+
+# ── Tuning: worker processes & connections ─────────────────────────────────
+# These go in /etc/nginx/nginx.conf (top level), NOT inside the http block here.
+# Recommended values for the 24GB VPS:
+#
+#   worker_processes auto;          # one worker per CPU core
+#   worker_rlimit_nofile 1048576;   # match the systemd LimitNOFILE
+#   events {
+#       worker_connections 65535;   # per worker
+#       multi_accept on;
+#       use epoll;
+#   }
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name 104.207.74.15 _;
+
+    # ── Allow huge request bodies for /batch (up to 64MB CC lists) ──────────
+    client_max_body_size 128m;
+    client_body_buffer_size 1m;
+
+    # ── Timeouts: long enough for slow bot clients but not infinite ─────────
+    client_body_timeout 120s;
+    client_header_timeout 30s;
+    send_timeout 120s;
+    keepalive_timeout 65s;
+    keepalive_requests 1000;
+
+    # ── Access log (optional — disable for max throughput) ──────────────────
+    # access_log /var/log/nginx/shopify-api.access.log;
+    access_log off;
+    error_log  /var/log/nginx/shopify-api.error.log warn;
+
+    # ── Proxy headers ───────────────────────────────────────────────────────
+    proxy_http_version 1.1;
+    proxy_set_header   Connection "";
+    proxy_set_header   Host              $host;
+    proxy_set_header   X-Real-IP         $remote_addr;
+    proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header   X-Forwarded-Proto $scheme;
+
+    # ── Proxy timeouts: card checks can take up to 60s; batch up to 15min ───
+    proxy_connect_timeout   10s;
+    proxy_send_timeout      900s;
+    proxy_read_timeout      900s;
+    proxy_buffering         off;   # stream NDJSON /batch responses immediately
+    proxy_request_buffering off;   # stream POST body straight to backend
+
+    # ── Routes ──────────────────────────────────────────────────────────────
+    # Health check (no logging, no proxy buffering)
+    location = /health {
+        proxy_pass http://shopify_api_backend;
+        access_log off;
+    }
+
+    # Stats endpoint
+    location = /stats {
+        proxy_pass http://shopify_api_backend;
+        access_log off;
+    }
+
+    # Batch endpoint (NDJSON streaming)
+    location = /batch {
+        proxy_pass http://shopify_api_backend;
+        proxy_buffering off;
+        chunked_transfer_encoding on;
+    }
+
+    # Everything else (single-card checks)
+    location / {
+        proxy_pass http://shopify_api_backend;
+    }
+}

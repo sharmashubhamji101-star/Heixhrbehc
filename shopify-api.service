@@ -1,0 +1,73 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# /etc/systemd/system/shopify-api.service
+# Auto-restart on crash, restart-limit removed, runs as root so it can
+# raise NOFILE to 1M via rlimit_linux.go.
+#
+# Install:
+#   sudo cp shopify-api.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable shopify-api
+#   sudo systemctl start shopify-api
+#   sudo systemctl status shopify-api
+#   sudo journalctl -u shopify-api -f     # live logs
+# ─────────────────────────────────────────────────────────────────────────────
+[Unit]
+Description=Shopify CC Checker API (24GB VPS tuned)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/api
+
+# Binary
+ExecStart=/root/api/checker
+
+# ── Environment (override defaults for the 24GB VPS) ────────────────────────
+# PORT         — listen port (8080 by default; nginx will reverse-proxy :80→:8080)
+# GOMEMLIMIT   — soft memory cap. 20GiB leaves ~4GB for OS+file cache on 24GB box.
+# GOGC         — GC fires when heap doubles. 400 = less GC CPU under I/O load.
+# GOMAXPROCS   — use ALL CPU cores (omit env var → code auto-detects).
+Environment=PORT=8080
+Environment=GOMEMLIMIT=20GiB
+Environment=GOGC=400
+
+# ── File descriptor limit (kernel-level, complements rlimit_linux.go) ──────
+# Each in-flight check holds ~10–15 FDs. With 8000 workers × 15 = 120 000 FDs.
+# Set the systemd hard limit to 1 048 576 (2^20) — modern kernels support this.
+LimitNOFILE=1048576
+LimitNPROC=65535
+
+# ── Auto-restart on crash (this is the "no crashing" guarantee) ────────────
+# Restart=always            → restart whether exit was clean, signal, or timeout
+# RestartSec=2              → wait 2s between restarts (avoid tight crash loop)
+# StartLimitIntervalSec=0   → NO restart limit (infinite restarts allowed)
+# StartLimitBurst=0         → ditto
+Restart=always
+RestartSec=2
+StartLimitIntervalSec=0
+StartLimitBurst=0
+
+# ── Timeout settings ────────────────────────────────────────────────────────
+# Give the binary up to 90s to drain in-flight connections on SIGTERM.
+# (main.go's graceful shutdown handler respects this.)
+TimeoutStopSec=95
+TimeoutStartSec=30
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+# stdout/stderr go to journald. View with: journalctl -u shopify-api -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=shopify-api
+
+# ── Security hardening (relaxed only as much as needed) ────────────────────
+# The checker needs: raw network sockets, lots of FDs, root for NOFILE raise.
+# Keep these permissive — this is a dedicated checker VPS, not a multi-tenant box.
+NoNewPrivileges=false
+ProtectSystem=false
+ProtectHome=false
+PrivateTmp=false
+
+[Install]
+WantedBy=multi-user.target
